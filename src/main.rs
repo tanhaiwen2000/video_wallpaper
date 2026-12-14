@@ -7,13 +7,15 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use windows_sys::core::w;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    RedrawWindow, ScreenToClient, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
+    EnumDisplayMonitors, RedrawWindow, ScreenToClient, HDC, HMONITOR, RDW_ALLCHILDREN,
+    RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -28,20 +30,22 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, TrackPopupMenu,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK,
-    MF_STRING, MSG, SMTO_NORMAL, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY, WM_NULL,
-    WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
+    LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, TrackPopupMenu, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK, MF_STRING, MSG,
+    SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    WM_COMMAND, WM_DESTROY, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_VISIBLE,
 };
 
 const WM_TRAYICON: u32 = WM_USER + 1;
 const ID_MENU_PAUSE: usize = 1001;
 const ID_MENU_EXIT: usize = 1002;
-const MPV_PIPE: &str = r"\\.\pipe\rust_wp_mpv_ipc";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static MONITOR_COUNT: AtomicUsize = AtomicUsize::new(0);
+static IS_PAUSED: AtomicBool = AtomicBool::new(false);
 
 fn show_error(msg: &str) {
     let text: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
@@ -51,7 +55,6 @@ fn show_error(msg: &str) {
     }
 }
 
-/// 弹出 Windows 原生文件选择框（双击运行程序时触发）
 fn pick_video_file() -> Option<String> {
     let mut file_buf = vec![0u16; 4096];
     let filter = w!(
@@ -75,24 +78,47 @@ fn pick_video_file() -> Option<String> {
     Some(String::from_utf16_lossy(&file_buf[..len]))
 }
 
-/// 采用 mpv 官方一致的桌面 WorkerW 查找逻辑，同时兼容 Win10 与 Win11 24H2+
+/// 枚举所有连接中的显示器区域（虚拟桌面坐标）
+unsafe fn enum_monitors() -> Vec<RECT> {
+    unsafe extern "system" fn enum_monitors_proc(
+        _hmonitor: HMONITOR,
+        _hdc: HDC,
+        lprc_monitor: *mut RECT,
+        lparam: LPARAM,
+    ) -> i32 {
+        if !lprc_monitor.is_null() {
+            let list = &mut *(lparam as *mut Vec<RECT>);
+            list.push(*lprc_monitor);
+        }
+        1
+    }
+
+    let mut monitors: Vec<RECT> = Vec::new();
+    EnumDisplayMonitors(
+        null_mut(),
+        null(),
+        Some(enum_monitors_proc),
+        &mut monitors as *mut Vec<RECT> as LPARAM,
+    );
+    monitors
+}
+
 unsafe fn find_workerw() -> Option<HWND> {
     let progman = FindWindowW(w!("Progman"), null());
     if progman.is_null() {
         return None;
     }
 
-    // 使用 (0x0D, 1) 唤醒桌面分离出壁纸专用 WorkerW
     let mut result: usize = 0;
     SendMessageTimeoutW(progman, 0x052C, 0x0D, 1, SMTO_NORMAL, 1000, &mut result);
 
-    // 1) Windows 11 24H2+：WorkerW 直接作为 Progman 的子窗口存在（位于图标层下方）
+    // Win11 24H2+
     let workerw_in_progman = FindWindowExW(progman, null_mut(), w!("WorkerW"), null());
     if !workerw_in_progman.is_null() {
         return Some(workerw_in_progman);
     }
 
-    // 2) Windows 10 / Windows 11 23H2 及更早版本：找包含 SHELLDLL_DefView 的窗口后面的兄弟 WorkerW
+    // Win10 / Win11 <24H2
     unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
         let def_view = FindWindowExW(hwnd, null_mut(), w!("SHELLDLL_DefView"), null());
         if !def_view.is_null() {
@@ -148,11 +174,24 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let cmd = wparam & 0xFFFF;
             if cmd == ID_MENU_PAUSE {
-                if let Ok(mut pipe) = OpenOptions::new().write(true).open(MPV_PIPE) {
-                    let _ = pipe.write_all(b"cycle pause\n");
+                // 同步控制所有屏幕暂停/继续
+                let now_paused = !IS_PAUSED.load(Ordering::Relaxed);
+                IS_PAUSED.store(now_paused, Ordering::Relaxed);
+                let ipc_cmd: &[u8] = if now_paused {
+                    b"set pause yes\n"
+                } else {
+                    b"set pause no\n"
+                };
+
+                let count = MONITOR_COUNT.load(Ordering::Relaxed);
+                for idx in 0..count {
+                    let pipe_name = format!(r"\\.\pipe\rust_wp_mpv_ipc_{idx}");
+                    if let Ok(mut pipe) = OpenOptions::new().write(true).open(&pipe_name) {
+                        let _ = pipe.write_all(ipc_cmd);
+                    }
                 }
             } else if cmd == ID_MENU_EXIT {
-                DestroyWindow(hwnd);
+                PostQuitMessage(0);
             }
             0
         }
@@ -176,11 +215,10 @@ fn find_mpv_exe() -> Option<PathBuf> {
     None
 }
 
-fn spawn_mpv(hwnd: HWND, video_path: &str) -> Result<Child, String> {
-    // 优先使用同目录 mpv.exe，其次尝试系统 PATH 中的 mpv.exe
+fn spawn_mpv(hwnd: HWND, video_path: &str, pipe_name: &str) -> Result<Child, String> {
     let mpv_path = find_mpv_exe().unwrap_or_else(|| PathBuf::from("mpv.exe"));
     let wid_arg = format!("--wid={}", hwnd as usize);
-    let ipc_arg = format!("--input-ipc-server={MPV_PIPE}");
+    let ipc_arg = format!("--input-ipc-server={pipe_name}");
 
     let mut cmd = Command::new(&mpv_path);
     cmd.args([
@@ -204,7 +242,7 @@ fn spawn_mpv(hwnd: HWND, video_path: &str) -> Result<Child, String> {
 
     cmd.spawn().map_err(|e| {
         format!(
-            "无法启动 mpv.exe！\n\n请确认已下载 Windows 版 mpv，并将 mpv.exe（及压缩包内附带的 dll）放到与本程序相同的文件夹中。\n\n尝试路径: {}\n系统错误: {e}",
+            "无法启动 mpv.exe！\n\n尝试路径: {}\n系统错误: {e}",
             mpv_path.display()
         )
     })
@@ -216,7 +254,7 @@ fn main() {
         Some(p) => p.clone(),
         None => match pick_video_file() {
             Some(p) => p,
-            None => return, // 用户取消选择
+            None => return,
         },
     };
 
@@ -227,6 +265,12 @@ fn main() {
             show_error("未能定位到 Windows 桌面窗口（Progman/WorkerW）。");
             return;
         };
+
+        let monitors = enum_monitors();
+        if monitors.is_empty() {
+            show_error("未检测到可用的显示器。");
+            return;
+        }
 
         let hinstance = GetModuleHandleW(null());
         let class_name = w!("RustVideoWallpaperClass");
@@ -240,45 +284,75 @@ fn main() {
         wc.lpszClassName = class_name;
         RegisterClassExW(&wc);
 
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let mut wallpapers: Vec<(HWND, Child)> = Vec::with_capacity(monitors.len());
 
-        let mut origin = POINT { x: 0, y: 0 };
-        ScreenToClient(parent_hwnd, &mut origin);
+        // 为每一块显示器创建独立窗口并启动对应渲染实例
+        for (idx, rect) in monitors.iter().enumerate() {
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
 
-        let hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
-            class_name,
-            w!("RustVideoWallpaper"),
-            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-            origin.x,
-            origin.y,
-            screen_w,
-            screen_h,
-            parent_hwnd,
-            null_mut(),
-            hinstance,
-            null(),
-        );
+            let mut origin = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            ScreenToClient(parent_hwnd, &mut origin);
 
-        if hwnd.is_null() {
-            show_error("创建壁纸宿主窗口失败。");
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
+                class_name,
+                w!("RustVideoWallpaper"),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                origin.x,
+                origin.y,
+                w,
+                h,
+                parent_hwnd,
+                null_mut(),
+                hinstance,
+                null(),
+            );
+
+            if hwnd.is_null() {
+                continue;
+            }
+
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                origin.x,
+                origin.y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+
+            let pipe_name = format!(r"\\.\pipe\rust_wp_mpv_ipc_{idx}");
+            match spawn_mpv(hwnd, &video_path, &pipe_name) {
+                Ok(child) => wallpapers.push((hwnd, child)),
+                Err(err_msg) => {
+                    DestroyWindow(hwnd);
+                    for (h_old, mut c_old) in wallpapers {
+                        let _ = c_old.kill();
+                        let _ = c_old.wait();
+                        DestroyWindow(h_old);
+                    }
+                    show_error(&err_msg);
+                    return;
+                }
+            }
+        }
+
+        if wallpapers.is_empty() {
+            show_error("未能创建任何显示器壁纸窗口。");
             return;
         }
 
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            origin.x,
-            origin.y,
-            screen_w,
-            screen_h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        MONITOR_COUNT.store(wallpapers.len(), Ordering::Relaxed);
 
+        // 在第一个显示器窗口上挂接系统托盘图标
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
+        nid.hWnd = wallpapers[0].0;
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
@@ -288,24 +362,16 @@ fn main() {
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
         Shell_NotifyIconW(NIM_ADD, &mut nid);
 
-        let mut mpv_child = match spawn_mpv(hwnd, &video_path) {
-            Ok(child) => child,
-            Err(err_msg) => {
-                Shell_NotifyIconW(NIM_DELETE, &mut nid);
-                DestroyWindow(hwnd);
-                show_error(&err_msg);
-                return;
-            }
-        };
-
-        // 检测 mpv 是否在启动瞬间崩溃退出
+        // 检查首个 mpv 是否瞬间崩溃
         thread::sleep(Duration::from_millis(600));
-        if let Ok(Some(status)) = mpv_child.try_wait() {
+        if let Ok(Some(status)) = wallpapers[0].1.try_wait() {
             Shell_NotifyIconW(NIM_DELETE, &mut nid);
-            DestroyWindow(hwnd);
-            show_error(&format!(
-                "mpv.exe 启动后立即异常退出（退出码: {status}）。\n\n请检查视频文件是否损坏，或在终端手动运行 mpv.exe \"{video_path}\" 查看具体报错。"
-            ));
+            for (hwnd, mut child) in wallpapers {
+                let _ = child.kill();
+                let _ = child.wait();
+                DestroyWindow(hwnd);
+            }
+            show_error(&format!("mpv.exe 启动后立即异常退出（退出码: {status}）。"));
             return;
         }
 
@@ -315,9 +381,13 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        let _ = mpv_child.kill();
-        let _ = mpv_child.wait();
+        // 退出时统一清理所有屏幕的 mpv 和窗口，并刷新还原原壁纸
         Shell_NotifyIconW(NIM_DELETE, &mut nid);
+        for (hwnd, mut child) in wallpapers {
+            let _ = child.kill();
+            let _ = child.wait();
+            DestroyWindow(hwnd);
+        }
         RedrawWindow(
             parent_hwnd,
             null(),
