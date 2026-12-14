@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::env;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,6 +18,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -32,16 +36,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW,
     LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, TrackPopupMenu, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK, MF_STRING, MSG,
-    SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WM_COMMAND, WM_DESTROY, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY, WM_NULL,
+    WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 
 const WM_TRAYICON: u32 = WM_USER + 1;
-const ID_MENU_PAUSE: usize = 1001;
-const ID_MENU_EXIT: usize = 1002;
+const ID_MENU_CHANGE: usize = 1001;
+const ID_MENU_PAUSE: usize = 1002;
+const ID_MENU_AUTOSTART: usize = 1003;
+const ID_MENU_EXIT: usize = 1004;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static MONITOR_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -53,6 +59,87 @@ fn show_error(msg: &str) {
     unsafe {
         MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
     }
+}
+
+fn config_path() -> Option<PathBuf> {
+    env::current_exe()
+        .ok()?
+        .parent()
+        .map(|dir| dir.join("last_video.txt"))
+}
+
+fn save_last_video(path: &str) {
+    if let Some(cfg) = config_path() {
+        let _ = fs::write(cfg, path);
+    }
+}
+
+fn load_last_video() -> Option<String> {
+    let cfg = config_path()?;
+    let content = fs::read_to_string(cfg).ok()?;
+    let trimmed = content.trim().to_string();
+    if !trimmed.is_empty() && Path::new(&trimmed).exists() {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// 检查当前是否已设置开机自启动
+unsafe fn is_autostart_enabled() -> bool {
+    let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let value_name = w!("RustVideoWallpaper");
+    let mut hkey: HKEY = null_mut();
+
+    if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey) != 0 {
+        return false;
+    }
+
+    let exists = RegQueryValueExW(hkey, value_name, null(), null_mut(), null_mut(), null_mut()) == 0;
+    RegCloseKey(hkey);
+    exists
+}
+
+/// 开启或关闭开机自启动
+unsafe fn set_autostart(enable: bool) -> Result<(), String> {
+    let subkey = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let value_name = w!("RustVideoWallpaper");
+    let mut hkey: HKEY = null_mut();
+
+    let err = RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_WRITE, &mut hkey);
+    if err != 0 {
+        return Err(format!("打开注册表失败，错误码: {err}"));
+    }
+
+    let res = if enable {
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        let cmd_str = format!("\"{}\" --autostart", exe.display());
+        let wide: Vec<u16> = cmd_str.encode_utf16().chain(Some(0)).collect();
+        let set_err = RegSetValueExW(
+            hkey,
+            value_name,
+            0,
+            REG_SZ,
+            wide.as_ptr() as *const u8,
+            (wide.len() * 2) as u32,
+        );
+        if set_err == 0 {
+            Ok(())
+        } else {
+            Err(format!("写入开机自启注册表失败，错误码: {set_err}"))
+        }
+    } else {
+        let del_err = RegDeleteValueW(hkey, value_name);
+        if del_err == 0 || del_err == 2 {
+            // 2 = ERROR_FILE_NOT_FOUND（本来就不存在也算关闭成功）
+            Ok(())
+        } else {
+            Err(format!("移除开机自启失败，错误码: {del_err}"))
+        }
+    };
+
+    RegCloseKey(hkey);
+    res
 }
 
 fn pick_video_file() -> Option<String> {
@@ -78,7 +165,28 @@ fn pick_video_file() -> Option<String> {
     Some(String::from_utf16_lossy(&file_buf[..len]))
 }
 
-/// 枚举所有连接中的显示器区域（虚拟桌面坐标）
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn send_ipc_to_all(cmd_bytes: &[u8]) {
+    let count = MONITOR_COUNT.load(Ordering::Relaxed);
+    for idx in 0..count {
+        let pipe_name = format!(r"\\.\pipe\rust_wp_mpv_ipc_{idx}");
+        if let Ok(mut pipe) = OpenOptions::new().write(true).open(&pipe_name) {
+            let _ = pipe.write_all(cmd_bytes);
+        }
+    }
+}
+
 unsafe fn enum_monitors() -> Vec<RECT> {
     unsafe extern "system" fn enum_monitors_proc(
         _hmonitor: HMONITOR,
@@ -138,7 +246,7 @@ unsafe fn find_workerw() -> Option<HWND> {
         return Some(workerw);
     }
 
-    Some(progman)
+    None
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -153,7 +261,24 @@ unsafe extern "system" fn wnd_proc(
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 let hmenu = CreatePopupMenu();
-                AppendMenuW(hmenu, MF_STRING, ID_MENU_PAUSE, w!("暂停 / 继续"));
+
+                AppendMenuW(hmenu, MF_STRING, ID_MENU_CHANGE, w!("更换视频..."));
+
+                let pause_flag = if IS_PAUSED.load(Ordering::Relaxed) {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                AppendMenuW(hmenu, pause_flag, ID_MENU_PAUSE, w!("暂停播放"));
+
+                let autostart_flag = if is_autostart_enabled() {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                AppendMenuW(hmenu, autostart_flag, ID_MENU_AUTOSTART, w!("开机自启动"));
+
+                AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
                 AppendMenuW(hmenu, MF_STRING, ID_MENU_EXIT, w!("退出壁纸"));
 
                 SetForegroundWindow(hwnd);
@@ -173,8 +298,18 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND => {
             let cmd = wparam & 0xFFFF;
-            if cmd == ID_MENU_PAUSE {
-                // 同步控制所有屏幕暂停/继续
+            if cmd == ID_MENU_CHANGE {
+                if let Some(new_path) = pick_video_file() {
+                    save_last_video(&new_path);
+                    let load_cmd = format!(
+                        "{{\"command\":[\"loadfile\",\"{}\",\"replace\"]}}\n",
+                        json_escape(&new_path)
+                    );
+                    send_ipc_to_all(load_cmd.as_bytes());
+                    IS_PAUSED.store(false, Ordering::Relaxed);
+                    send_ipc_to_all(b"set pause no\n");
+                }
+            } else if cmd == ID_MENU_PAUSE {
                 let now_paused = !IS_PAUSED.load(Ordering::Relaxed);
                 IS_PAUSED.store(now_paused, Ordering::Relaxed);
                 let ipc_cmd: &[u8] = if now_paused {
@@ -182,13 +317,11 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     b"set pause no\n"
                 };
-
-                let count = MONITOR_COUNT.load(Ordering::Relaxed);
-                for idx in 0..count {
-                    let pipe_name = format!(r"\\.\pipe\rust_wp_mpv_ipc_{idx}");
-                    if let Ok(mut pipe) = OpenOptions::new().write(true).open(&pipe_name) {
-                        let _ = pipe.write_all(ipc_cmd);
-                    }
+                send_ipc_to_all(ipc_cmd);
+            } else if cmd == ID_MENU_AUTOSTART {
+                let target = !is_autostart_enabled();
+                if let Err(err) = set_autostart(target) {
+                    show_error(&err);
                 }
             } else if cmd == ID_MENU_EXIT {
                 PostQuitMessage(0);
@@ -250,25 +383,58 @@ fn spawn_mpv(hwnd: HWND, video_path: &str, pipe_name: &str) -> Result<Child, Str
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let video_path = match args.get(1) {
-        Some(p) => p.clone(),
-        None => match pick_video_file() {
+    let is_autostart = args.iter().any(|a| a == "--autostart");
+
+    let video_path = if is_autostart {
+        // 开机自启模式：读取上次记忆的视频；如果文件不存在了则静默退出，避免开机弹窗打扰
+        match load_last_video() {
             Some(p) => p,
             None => return,
-        },
+        }
+    } else if let Some(p) = args.get(1) {
+        save_last_video(p);
+        p.clone()
+    } else {
+        match pick_video_file() {
+            Some(p) => {
+                save_last_video(&p);
+                p
+            }
+            None => return,
+        }
     };
 
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        let Some(parent_hwnd) = find_workerw() else {
-            show_error("未能定位到 Windows 桌面窗口（Progman/WorkerW）。");
+        // 开机自启时，资源管理器桌面可能还在初始化，最多重试等待 10 秒
+        let max_tries = if is_autostart { 20 } else { 1 };
+        let mut parent_hwnd = None;
+        for _ in 0..max_tries {
+            if let Some(h) = find_workerw() {
+                parent_hwnd = Some(h);
+                break;
+            }
+            if is_autostart {
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+
+        let Some(parent_hwnd) = parent_hwnd.or_else(|| {
+            let p = FindWindowW(w!("Progman"), null());
+            if p.is_null() { None } else { Some(p) }
+        }) else {
+            if !is_autostart {
+                show_error("未能定位到 Windows 桌面窗口（Progman/WorkerW）。");
+            }
             return;
         };
 
         let monitors = enum_monitors();
         if monitors.is_empty() {
-            show_error("未检测到可用的显示器。");
+            if !is_autostart {
+                show_error("未检测到可用的显示器。");
+            }
             return;
         }
 
@@ -286,7 +452,6 @@ fn main() {
 
         let mut wallpapers: Vec<(HWND, Child)> = Vec::with_capacity(monitors.len());
 
-        // 为每一块显示器创建独立窗口并启动对应渲染实例
         for (idx, rect) in monitors.iter().enumerate() {
             let w = rect.right - rect.left;
             let h = rect.bottom - rect.top;
@@ -349,7 +514,6 @@ fn main() {
 
         MONITOR_COUNT.store(wallpapers.len(), Ordering::Relaxed);
 
-        // 在第一个显示器窗口上挂接系统托盘图标
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = wallpapers[0].0;
@@ -362,7 +526,6 @@ fn main() {
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
         Shell_NotifyIconW(NIM_ADD, &mut nid);
 
-        // 检查首个 mpv 是否瞬间崩溃
         thread::sleep(Duration::from_millis(600));
         if let Ok(Some(status)) = wallpapers[0].1.try_wait() {
             Shell_NotifyIconW(NIM_DELETE, &mut nid);
@@ -381,7 +544,6 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        // 退出时统一清理所有屏幕的 mpv 和窗口，并刷新还原原壁纸
         Shell_NotifyIconW(NIM_DELETE, &mut nid);
         for (hwnd, mut child) in wallpapers {
             let _ = child.kill();
